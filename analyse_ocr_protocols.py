@@ -16,6 +16,11 @@ Next to the protocols and all images, both views also have the images that the P
 as cervix (max_pred = --pn-cervix-class), whatever their protocol. It is a class of its own: it is not combined
 with the protocols and not part of the Shapley values. Images missing from the PN_CompleteV1 CSV count as not cervix.
 
+The metrics are also given for the children grouped by how many images they have (--n-image-bins), using all of
+their images, and for the children that have images both with and without a CervixL length (lengths_mm above 0 in
+the us-ocr results), using all of their images, only those with a CervixL and only those without. Images missing
+from the us-ocr results count as without a CervixL.
+
 With --auc-by-n-images, also the ensemble AUC by number of images: each child keeps at most n of its images (with
 or without a protocol), drawn at random --n-draws times, for n = 1, 2, ... in both views. It shows how much of a
 combination's AUC could come from simply having more images.
@@ -31,7 +36,7 @@ Usage: python analyse_ocr_protocols.py <run_dir>/<test name> <us-ocr results.csv
        [--ocr-path-column file_path] [--ocr-path-root <folder joined onto the OCR paths>]
        [--pn-predictions <PN_CompleteV1_cls_outputs.csv>] [--pn-path-column file_path]
        [--pn-path-root <folder joined onto the PN_CompleteV1 paths>]
-       [--auc-by-n-images] [--n-draws 20] [--max-images <n>]
+       [--n-image-bins 1 2 3 4 5 6 11 21] [--auc-by-n-images] [--n-draws 20] [--max-images <n>]
 """
 
 # %%Imports
@@ -73,16 +78,28 @@ def image_paths(paths, path_root):
     return pl.Series("image_path", [os.path.normpath(path) for path in paths])
 
 
+def has_cervix_length():
+    """Whether an image has a CervixL length above 0 in lengths_mm (';'-separated values in mm, empty if none)."""
+    lengths = (
+        pl.col("lengths_mm")
+        .str.split(";")
+        .list.eval(pl.element().cast(pl.Float64, strict=False))
+    )
+    return (lengths.list.max() > 0).fill_null(False).alias("has_cervix_length")
+
+
 def load_protocols(ocr_path, path_column, path_root):
-    """Cervix protocol of each image in a us-ocr results CSV, keyed by image_path (null if OCR found none).
+    """Cervix protocol of each image in a us-ocr results CSV (null if OCR found none) and whether it has a CervixL
+    length, keyed by image_path.
 
     image_path is the path column with path_root joined onto it if given (absolute paths are kept as they are).
     """
     ocr = pl.read_csv(ocr_path, infer_schema=False)
-    if path_column not in ocr.columns:
-        raise ValueError(
-            f"{ocr_path} has no column {path_column}. Its columns are {ocr.columns}"
-        )
+    for column in [path_column, "protocol", "lengths_mm"]:
+        if column not in ocr.columns:
+            raise ValueError(
+                f"{ocr_path} has no column {column}. Its columns are {ocr.columns}"
+            )
 
     # Rows without a path cannot be matched to an image
     ocr = ocr.drop_nulls(path_column)
@@ -108,6 +125,7 @@ def load_protocols(ocr_path, path_column, path_root):
             pl.when(pl.col("protocol").is_in(cervix_protocols()))
             .then(pl.col("protocol"))
             .alias("protocol"),
+            has_cervix_length(),
         ]
     )
 
@@ -157,15 +175,21 @@ def print_coverage(images):
     """Images and children per protocol, how many of them PN_CompleteV1 predicts as cervix, and children by how
     many of the 4 protocols they have."""
     image_rows = images.select(
-        ["CPR_CHILD", "image_path", "protocol", "pn_cervix"]
+        ["CPR_CHILD", "image_path", "protocol", "pn_cervix", "has_cervix_length"]
     ).unique()
     children = image_rows["CPR_CHILD"].n_unique()
     pn_children = image_rows.filter(pl.col("pn_cervix"))["CPR_CHILD"].n_unique()
+    length_children = image_rows.filter(pl.col("has_cervix_length"))[
+        "CPR_CHILD"
+    ].n_unique()
 
     print(
         f"\n{image_rows['image_path'].n_unique():,} images of {children:,} children, "
         f"{image_rows['protocol'].is_not_null().sum():,} with a cervix protocol and "
         f"{image_rows['pn_cervix'].sum():,} predicted as cervix by PN_CompleteV1 (of {pn_children:,} children)"
+    )
+    print(
+        f"{image_rows['has_cervix_length'].sum():,} images with a CervixL length (of {length_children:,} children)"
     )
     per_protocol = (
         image_rows.group_by("protocol")
@@ -231,6 +255,97 @@ def evaluate_images(images, n_bootstrap, rng):
     result["fold_AUC_mean"] = round(float(np.mean(fold_aucs)), 4)
     result["fold_AUC_sd"] = round(float(np.std(fold_aucs)), 4)
     return result
+
+
+def metric_columns():
+    """The columns of evaluate_images that are printed."""
+    return [
+        "children",
+        "preterm",
+        "images",
+        "AUC",
+        "AUC_lower",
+        "AUC_upper",
+        "SensAtSpec",
+        "Sensitivity",
+        "Specificity",
+        "fold_AUC_mean",
+        "fold_AUC_sd",
+    ]
+
+
+def has_both_labels(images):
+    """Whether images has preterm and term children, so that the AUC is defined."""
+    return images["label"].cast(pl.Boolean).n_unique() == 2
+
+
+def evaluate_by_n_images(images, bin_edges, n_bootstrap, rng):
+    """Metrics of the children grouped by how many images they have, using all of their images.
+
+    bin_edges are the fewest images of each group; the last group has no upper limit.
+    """
+    images_per_child = images.group_by("CPR_CHILD").agg(
+        pl.col("image_path").n_unique().alias("n")
+    )
+    rows = []
+    for index, fewest in enumerate(bin_edges):
+        if index + 1 < len(bin_edges):
+            most = bin_edges[index + 1] - 1
+            in_bin = (pl.col("n") >= fewest) & (pl.col("n") <= most)
+            if most == fewest:
+                name = str(fewest)
+            else:
+                name = f"{fewest}-{most}"
+        else:
+            most = None
+            in_bin = pl.col("n") >= fewest
+            name = f"{fewest}+"
+
+        children = images_per_child.filter(in_bin)["CPR_CHILD"]
+        bin_images = images.filter(pl.col("CPR_CHILD").is_in(children.implode()))
+        if not has_both_labels(bin_images):
+            print(
+                f"No AUC for n_images {name}: {children.len():,} children, not both preterm and term"
+            )
+            continue
+        rows.append(
+            {
+                "n_images": name,
+                "fewest_images": fewest,
+                "most_images": most,
+                **evaluate_images(bin_images, n_bootstrap, rng),
+            }
+        )
+    return rows
+
+
+def evaluate_cervix_length(images, n_bootstrap, rng):
+    """Metrics of the children with images both with and without a CervixL length, using all of their images, only
+    those with a CervixL and only those without."""
+    children = (
+        images.group_by("CPR_CHILD")
+        .agg(pl.col("has_cervix_length").n_unique().alias("n"))
+        .filter(pl.col("n") == 2)["CPR_CHILD"]
+    )
+    child_images = images.filter(pl.col("CPR_CHILD").is_in(children.implode()))
+    if not has_both_labels(child_images):
+        print(
+            f"No AUC with and without CervixL: {children.len():,} children have images with and without one, "
+            f"not both preterm and term"
+        )
+        return []
+
+    subsets = {
+        "all images": child_images,
+        "with CervixL": child_images.filter(pl.col("has_cervix_length")),
+        "without CervixL": child_images.filter(~pl.col("has_cervix_length")),
+    }
+    rows = []
+    for name, subset in subsets.items():
+        rows.append(
+            {"images_used": name, **evaluate_images(subset, n_bootstrap, rng)}
+        )
+    return rows
 
 
 def sorted_mean(preds, starts, counts):
@@ -529,6 +644,14 @@ parser.add_argument(
     help="Bootstrap resamples for the ensemble's 95%% CIs",
 )
 parser.add_argument(
+    "--n-image-bins",
+    type=int,
+    nargs="+",
+    default=[1, 2, 3, 4, 5, 6, 11, 21],
+    help="Fewest images of each group of children for the metrics by number of images; the last group has no "
+    "upper limit",
+)
+parser.add_argument(
     "--auc-by-n-images",
     action="store_true",
     help="Also compute the ensemble AUC when each child keeps at most n random images",
@@ -546,6 +669,8 @@ parser.add_argument(
 )
 parser.add_argument("--seed", type=int, default=0)
 args = parser.parse_args()
+if args.n_image_bins[0] < 1 or args.n_image_bins != sorted(set(args.n_image_bins)):
+    parser.error("--n-image-bins must be increasing numbers of at least 1")
 
 protocols = cervix_protocols()
 ocr = load_protocols(args.ocr_results, args.ocr_path_column, args.ocr_path_root)
@@ -602,11 +727,19 @@ for path in prediction_files:
             f"No test image is in {args.pn_predictions}, e.g. test image {images['image_path'][0]} and PN_CompleteV1 "
             f"image {pn['image_path'][0]}. Check --pn-path-column and --pn-path-root"
         )
-    # Images that PN_CompleteV1 has no prediction for count as not cervix
-    images = images.with_columns(pl.col("pn_cervix").fill_null(False))
+    # Images that PN_CompleteV1 has no prediction for count as not cervix, and images not in the OCR results as
+    # without a CervixL
+    images = images.with_columns(
+        [
+            pl.col("pn_cervix").fill_null(False),
+            pl.col("has_cervix_length").fill_null(False),
+        ]
+    )
 
     combination_rows = []
     shapley_rows = []
+    by_n_image_rows = []
+    cervix_length_rows = []
     n_image_rows = []
     for group, condition in test_groups().items():
         group_images = images.filter(condition)
@@ -634,20 +767,7 @@ for path in prediction_files:
                 )
                 print(
                     group_df.filter(pl.col("view") == view).select(
-                        [
-                            "combination",
-                            "children",
-                            "preterm",
-                            "images",
-                            "AUC",
-                            "AUC_lower",
-                            "AUC_upper",
-                            "SensAtSpec",
-                            "Sensitivity",
-                            "Specificity",
-                            "fold_AUC_mean",
-                            "fold_AUC_sd",
-                        ]
+                        ["combination", *metric_columns()]
                     )
                 )
 
@@ -671,6 +791,43 @@ for path in prediction_files:
                             "protocol": list(shapley),
                             "AUC_contribution": list(shapley.values()),
                         }
+                    )
+                )
+
+        # %%Metrics of the children grouped by how many images they have
+        # Its own generator, so that these CIs do not depend on the combinations above
+        print(f"\n{group}: ensemble metrics (95% CI) of the children with n images, using all of their images")
+        group_by_n_image_rows = evaluate_by_n_images(
+            group_images,
+            args.n_image_bins,
+            args.n_bootstrap,
+            np.random.default_rng(args.seed),
+        )
+        if group_by_n_image_rows:
+            for row in group_by_n_image_rows:
+                by_n_image_rows.append({"group": group, **row})
+            with pl.Config(tbl_rows=-1, tbl_cols=-1, tbl_width_chars=250):
+                print(
+                    pl.DataFrame(group_by_n_image_rows).select(
+                        ["n_images", *metric_columns()]
+                    )
+                )
+
+        # %%Metrics with and without the images that have a CervixL length
+        print(
+            f"\n{group}: ensemble metrics (95% CI) of the children with images both with and without a CervixL, "
+            f"from all, only CervixL and only non-CervixL images"
+        )
+        group_cervix_length_rows = evaluate_cervix_length(
+            group_images, args.n_bootstrap, np.random.default_rng(args.seed)
+        )
+        if group_cervix_length_rows:
+            for row in group_cervix_length_rows:
+                cervix_length_rows.append({"group": group, **row})
+            with pl.Config(tbl_rows=-1, tbl_cols=-1, tbl_width_chars=250):
+                print(
+                    pl.DataFrame(group_cervix_length_rows).select(
+                        ["images_used", *metric_columns()]
                     )
                 )
 
@@ -702,6 +859,14 @@ for path in prediction_files:
     if shapley_rows:
         pl.DataFrame(shapley_rows).write_csv(
             os.path.join(save_path, f"shapley_{cutoff}.csv")
+        )
+    if by_n_image_rows:
+        pl.DataFrame(by_n_image_rows).write_csv(
+            os.path.join(save_path, f"children_by_n_images_{cutoff}.csv")
+        )
+    if cervix_length_rows:
+        pl.DataFrame(cervix_length_rows).write_csv(
+            os.path.join(save_path, f"cervix_length_{cutoff}.csv")
         )
     if n_image_rows:
         pl.DataFrame(n_image_rows).write_csv(
