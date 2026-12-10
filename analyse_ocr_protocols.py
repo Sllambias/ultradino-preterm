@@ -16,8 +16,8 @@ Next to the protocols and all images, both views also have the images that the P
 as cervix (max_pred = --pn-cervix-class), whatever their protocol. It is a class of its own: it is not combined
 with the protocols and not part of the Shapley values. Images missing from the PN_CompleteV1 CSV count as not cervix.
 
-The metrics are also given for the children grouped by how many images they have (--n-image-bins), using all of
-their images, and for the children that have images both with and without a CervixL length (lengths_mm above 0 in
+The metrics are also given for the children grouped by how many images of the 4 protocols they have
+(--n-image-bins), using all of their images, and for the children that have images both with and without a CervixL length (lengths_mm above 0 in
 the us-ocr results), using all of their images, only those with a CervixL and only those without. Images missing
 from the us-ocr results count as without a CervixL.
 
@@ -36,7 +36,7 @@ Usage: python analyse_ocr_protocols.py <run_dir>/<test name> <us-ocr results.csv
        [--ocr-path-column file_path] [--ocr-path-root <folder joined onto the OCR paths>]
        [--pn-predictions <PN_CompleteV1_cls_outputs.csv>] [--pn-path-column file_path]
        [--pn-path-root <folder joined onto the PN_CompleteV1 paths>]
-       [--n-image-bins 1 2 3 4 5 6 11 21] [--auc-by-n-images] [--n-draws 20] [--max-images <n>]
+       [--n-image-bins 0 1 2 3 4 5 6 11 21] [--auc-by-n-images] [--n-draws 20] [--max-images <n>]
 """
 
 # %%Imports
@@ -280,12 +280,17 @@ def has_both_labels(images):
 
 
 def evaluate_by_n_images(images, bin_edges, n_bootstrap, rng):
-    """Metrics of the children grouped by how many images they have, using all of their images.
+    """Metrics of the children grouped by how many images of the cervix protocols they have, using all of their
+    images.
 
-    bin_edges are the fewest images of each group; the last group has no upper limit.
+    bin_edges are the fewest protocol images of each group; the last group has no upper limit.
     """
+    # protocol is null for images without one of the cervix protocols
     images_per_child = images.group_by("CPR_CHILD").agg(
-        pl.col("image_path").n_unique().alias("n")
+        pl.col("image_path")
+        .filter(pl.col("protocol").is_not_null())
+        .n_unique()
+        .alias("n")
     )
     rows = []
     for index, fewest in enumerate(bin_edges):
@@ -305,14 +310,14 @@ def evaluate_by_n_images(images, bin_edges, n_bootstrap, rng):
         bin_images = images.filter(pl.col("CPR_CHILD").is_in(children.implode()))
         if not has_both_labels(bin_images):
             print(
-                f"No AUC for n_images {name}: {children.len():,} children, not both preterm and term"
+                f"No AUC for n_protocol_images {name}: {children.len():,} children, not both preterm and term"
             )
             continue
         rows.append(
             {
-                "n_images": name,
-                "fewest_images": fewest,
-                "most_images": most,
+                "n_protocol_images": name,
+                "fewest_protocol_images": fewest,
+                "most_protocol_images": most,
                 **evaluate_images(bin_images, n_bootstrap, rng),
             }
         )
@@ -647,9 +652,9 @@ parser.add_argument(
     "--n-image-bins",
     type=int,
     nargs="+",
-    default=[1, 2, 3, 4, 5, 6, 11, 21],
-    help="Fewest images of each group of children for the metrics by number of images; the last group has no "
-    "upper limit",
+    default=[0, 1, 2, 3, 4, 5, 6, 11, 21],
+    help="Fewest images of the cervix protocols of each group of children for the metrics by number of images; "
+    "the last group has no upper limit",
 )
 parser.add_argument(
     "--auc-by-n-images",
@@ -669,8 +674,8 @@ parser.add_argument(
 )
 parser.add_argument("--seed", type=int, default=0)
 args = parser.parse_args()
-if args.n_image_bins[0] < 1 or args.n_image_bins != sorted(set(args.n_image_bins)):
-    parser.error("--n-image-bins must be increasing numbers of at least 1")
+if args.n_image_bins[0] < 0 or args.n_image_bins != sorted(set(args.n_image_bins)):
+    parser.error("--n-image-bins must be increasing numbers of at least 0")
 
 protocols = cervix_protocols()
 ocr = load_protocols(args.ocr_results, args.ocr_path_column, args.ocr_path_root)
@@ -794,9 +799,12 @@ for path in prediction_files:
                     )
                 )
 
-        # %%Metrics of the children grouped by how many images they have
+        # %%Metrics of the children grouped by how many images of the cervix protocols they have
         # Its own generator, so that these CIs do not depend on the combinations above
-        print(f"\n{group}: ensemble metrics (95% CI) of the children with n images, using all of their images")
+        print(
+            f"\n{group}: ensemble metrics (95% CI) of the children with n images of the cervix protocols, "
+            f"using all of their images"
+        )
         group_by_n_image_rows = evaluate_by_n_images(
             group_images,
             args.n_image_bins,
@@ -809,7 +817,7 @@ for path in prediction_files:
             with pl.Config(tbl_rows=-1, tbl_cols=-1, tbl_width_chars=250):
                 print(
                     pl.DataFrame(group_by_n_image_rows).select(
-                        ["n_images", *metric_columns()]
+                        ["n_protocol_images", *metric_columns()]
                     )
                 )
 
@@ -862,7 +870,7 @@ for path in prediction_files:
         )
     if by_n_image_rows:
         pl.DataFrame(by_n_image_rows).write_csv(
-            os.path.join(save_path, f"children_by_n_images_{cutoff}.csv")
+            os.path.join(save_path, f"children_by_n_protocol_images_{cutoff}.csv")
         )
     if cervix_length_rows:
         pl.DataFrame(cervix_length_rows).write_csv(
